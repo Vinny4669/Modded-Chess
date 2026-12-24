@@ -1,0 +1,491 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Simultaneous Chess</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;background:#172a33;color:#e8f0ee;font-family:system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;gap:12px;padding:16px;text-align:center}
+h1{margin:0;font:700 1.7rem Georgia,serif}
+p{margin:0;max-width:34rem;line-height:1.5}
+#status{font-size:1.15rem;font-weight:600;min-height:1.6em}
+button,input{font:inherit;padding:10px 16px;border-radius:6px;border:0}
+button{background:#f2b84b;color:#1d1a12;font-weight:700;cursor:pointer}
+#convite{display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
+input{width:min(80vw,24rem);background:#0f1d24;color:inherit}
+#board{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));grid-template-rows:repeat(8,minmax(0,1fr));width:min(94vw,70vh,560px);aspect-ratio:1;border:4px solid #0f1d24}
+.sq{position:relative;border:0;border-radius:0;padding:0;min-width:0;min-height:0;display:grid;place-items:center;background:#d6e2dc;font-size:min(9vw,7vh,52px);line-height:1;overflow:hidden}
+.sq.d{background:#5f8a8b}
+.w{color:#fff;text-shadow:0 0 2px #000,0 1px 3px #000}
+.b{color:#111;text-shadow:0 0 1px #fff}
+.last{box-shadow:inset 0 0 0 100px #f2b84b55}
+.sel{box-shadow:inset 0 0 0 4px #f2b84b}
+.hint::after{content:"";position:absolute;width:26%;height:26%;border-radius:50%;background:#0006}
+.mine{box-shadow:inset 0 0 0 4px #e0529c}
+.ghost{position:absolute;opacity:.55}
+.boom::before{content:"💥";position:absolute;top:0;right:0;font-size:.4em}
+#jogo{display:flex;flex-wrap:wrap;gap:16px;justify-content:center;align-items:flex-start}
+#painel{width:min(94vw,15rem);max-height:min(70vh,560px);overflow:auto;background:#0f1d24;border-radius:6px;padding:10px;text-align:left}
+#painel h2{font-size:1rem;margin:0 0 8px}
+#hist{margin:0;padding-left:2em;line-height:1.7;font-size:.9rem}
+.esp{filter:drop-shadow(0 0 4px #ffd23f) drop-shadow(0 0 8px #ffd23f)}
+#poderes{display:flex;flex-wrap:wrap;gap:6px;justify-content:center;max-width:40rem}
+#poderes b{width:100%}
+#poderes button{padding:8px 12px}
+.fx{position:fixed;pointer-events:none;z-index:9}
+body{overflow-x:hidden}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<h1>Simultaneous Chess</h1>
+<div id="status" aria-live="polite"></div>
+<button id="criar">Create room</button>
+<select id="preset" aria-label="Game preset" style="font:inherit;padding:8px"><option value="standard">Standard</option><option value="rooks">Sacrifice Rook</option><option value="knights">Knight Army</option><option value="wheel">Dharma Wheel</option><option value="bullshit">Bullshit</option></select>
+<a href="four.html" style="color:#f2b84b">3–4 players and bots</a>
+<button id="admin">Create admin room</button>
+<div id="convite" hidden><input id="link" readonly aria-label="Room link"><button id="copiar">Copy link</button></div>
+<div id="poderes" hidden></div>
+<div id="jogo" hidden><div id="board"></div><aside id="painel"><h2>Moves (white, black)</h2><ol id="hist"></ol><p id="publico"></p></aside></div>
+<button id="revanche" hidden>Play again</button>
+<p>White picks in secret, then black, and both pieces move together. Capture the king to win (in Knight Army, capture everything). Pieces landing on the same square or swapping places destroy each other. You may capture your own piece: if the enemy goes there too, you trap them.</p>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const GLYPH = {k:'♚',q:'♛',r:'♜',b:'♝',n:'♞',p:'♟', g:'✦', s:'⚔', t:'⧗', a:'➶'};
+let adminRoom = false, arm = null;
+const room = new URLSearchParams(location.hash.slice(1)).get('sala');
+const host = !room;
+let me = host ? 'w' : null, watchers = [];
+let peer, conn, S, pending, mine, sel;
+
+const status = t => $('status').textContent = t;
+
+function newGame(n = 0) {
+  const b = Array(64).fill(null), back = 'rnbqkbnr';
+  for (let c = 0; c < 8; c++) {
+    b[c] = {c:'b',t:back[c]}; b[8+c] = {c:'b',t:'p'};
+    b[48+c] = {c:'w',t:'p'}; b[56+c] = {c:'w',t:back[c]};
+  }
+  const preset = $('preset').value, other = c => c === 'w' ? 'b' : 'w';
+  if (preset === 'rooks') b.forEach(p => { if (p && p.t !== 'k') p.t = 'r'; });
+  if (preset === 'knights') {
+    b.fill(null);
+    for (let i = 0; i < 21; i++) { const j = i < 16 ? i : i + 1; b[j] = {c:'b',t:'n'}; b[63-j] = {c:'w',t:'n'}; }
+  }
+  if (preset === 'wheel') {
+    b.fill(null);
+    for (const [c, mid] of [['b', 11], ['w', 52]])
+      for (const d of [-9,-8,-7,-1,0,1,7,8,9]) b[mid+d] = {c, t: d ? 'n' : 'k', m:true};
+  }
+  if (preset === 'bullshit') {
+    b.fill(null);
+    const free = [...Array(64).keys()].sort(() => Math.random() - .5);
+    for (let i = 0; i < 32; i++) {
+      const c = i < 16 ? 'w' : 'b';
+      b[free[i]] = {c, t: i % 16 ? 'qrbnp'[Math.random()*5 | 0] : 'k', m:true};
+    }
+  }
+  return {preset, moves:[], royal: preset !== 'knights', b, turn:'w', n, over:null, last:[], boom:[], hist:[], taken:false, admin:adminRoom, fx:null, publico:0};
+}
+
+/* ---------- regras ---------- */
+function moves(b, i) {
+  const p = b[i], r = i >> 3, c = i % 8, out = [];
+  const ok = q => !q || !(q.c === p.c && q.t === 'k'); // friendly fire allowed, except own king
+  const inside = (y,x) => y >= 0 && y < 8 && x >= 0 && x < 8;
+  const add = (y,x) => { if (inside(y,x) && ok(b[y*8+x])) out.push(y*8+x); };
+  const slide = dirs => dirs.forEach(([dy,dx]) => {
+    for (let y=r+dy, x=c+dx; inside(y,x); y+=dy, x+=dx) { add(y,x); if (b[y*8+x]) break; }
+  });
+  const straight = [[1,0],[-1,0],[0,1],[0,-1]], diag = [[1,1],[1,-1],[-1,1],[-1,-1]];
+  if ('gs'.includes(p.t)) [...straight,...diag].forEach(([y,x]) => add(r+y,c+x));
+  if (p.t === 't') add(r + (p.c === 'w' ? -1 : 1), c);
+  if (p.t === 'p' || p.t === 'a') {
+    const d = p.c === 'w' ? -1 : 1, y = r + d;
+    if (inside(y,c) && !b[y*8+c]) {
+      out.push(y*8+c);
+      if (r === (p.c === 'w' ? 6 : 1) && !b[(y+d)*8+c]) out.push((y+d)*8+c);
+    }
+    for (const x of [c-1,c+1]) if (inside(y,x) && b[y*8+x] && ok(b[y*8+x])) out.push(y*8+x);
+  }
+  if (p.t === 'n') [[1,2],[2,1],[-1,2],[-2,1],[1,-2],[2,-1],[-1,-2],[-2,-1]].forEach(([y,x]) => add(r+y,c+x));
+  if (p.t === 'r' || p.t === 'q') slide(straight);
+  if (p.t === 'b' || p.t === 'q') slide(diag);
+  if (p.t === 'k') {
+    [...straight,...diag].forEach(([y,x]) => add(r+y,c+x));
+    if (!p.m && c === 4) { // roque
+      const rook = x => b[r*8+x]?.t === 'r' && b[r*8+x].c === p.c && !b[r*8+x].m;
+      if (rook(7) && !b[i+1] && !b[i+2]) out.push(i+2);
+      if (rook(0) && !b[i-1] && !b[i-2] && !b[i-3]) out.push(i-2);
+    }
+  }
+  return out;
+}
+
+function transfers(b, m) {
+  const t = [[m.f, m.t]];
+  if (b[m.f].t === 'k' && Math.abs(m.t - m.f) === 2)
+    t.push(m.t > m.f ? [m.f+3, m.f+1] : [m.f-4, m.f-1]);
+  return t;
+}
+
+const OPENINGS = [["QUEEN'S GAMBIT",'d2d4 d7d5 c2c4'],["KING'S GAMBIT",'e2e4 e7e5 f2f4'],['ITALIAN GAME','e2e4 e7e5 g1f3 b8c6 f1c4'],
+  ['RUY LOPEZ','e2e4 e7e5 g1f3 b8c6 f1b5'],['SICILIAN DEFENSE','e2e4 c7c5'],['FRENCH DEFENSE','e2e4 e7e6'],['CARO-KANN DEFENSE','e2e4 c7c6'],
+  ['SCANDINAVIAN DEFENSE','e2e4 d7d5'],["KING'S INDIAN DEFENSE",'d2d4 g8f6 c2c4 g7g6'],['LONDON SYSTEM','d2d4 c1f4'],['THE BONGCLOUD','e2e4 e1e2']];
+const square = i => 'abcdefgh'[i%8] + (8 - (i>>3));
+
+function checkEnd() {
+  const alive = c => S.b.some(p => p?.c === c && (!S.royal || p.t === 'k'));
+  const w = alive('w'), k = alive('b');
+  if (!w || !k) S.over = w ? 'w' : k ? 'b' : 'draw';
+}
+
+function resolve(w, k) {
+  const b = S.b;
+  const all = [w,k].map(m => transfers(b,m).map(([f,t], n) => ({f,t,p:b[f],dead:false, own: n === 0 && b[t]?.c === b[f].c})));
+  const list = all.flat(), boom = [];
+  for (const x of all[0]) for (const y of all[1]) {
+    if (x.t === y.t && (x.own || y.own)) { (x.own ? y : x).dead = true; (x.own ? x : y).trap = true; boom.push(x.t); }
+    else if (x.t === y.t || (x.f === y.t && x.t === y.f)) { x.dead = y.dead = true; boom.push(x.t, y.t); }
+  }
+  const still = i => b[i] && !list.some(y => y.f === i);
+  const victims = list.filter(x => !x.dead && still(x.t)).map(x => b[x.t]);
+  S.hist.push(all.map(([x]) => GLYPH[x.p.t] + '\uFE0E ' + square(x.f) + (still(x.t) ? '×' : '-') + square(x.t) + (x.dead ? ' 💥' : '')));
+  S.taken = boom.length > 0 || victims.length > 0;
+  const aura = list.filter(x => x.own && !x.trap && !x.dead).map(x => x.p.c);
+
+  let cutscene = null;
+  const played = [w,k].map(m => square(m.f) + square(m.t));
+  S.moves.push(...played);
+  const open = S.preset === 'standard' && OPENINGS.find(([, seq]) => {
+    const need = seq.split(' ');
+    return need.every(m => S.moves.includes(m)) && need.some(m => played.includes(m));
+  });
+  const trap = list.find(x => x.trap), queen = victims.find(v => v.t === 'q');
+  if (open) cutscene = {t:open[0], s:'opening detected', i:k.t};
+  if (queen) cutscene = {t:'QUEEN DOWN', s:(queen.c === 'w' ? 'White' : 'Black') + ' is cooked', i:list.find(x => b[x.t] === queen).t};
+  if (trap) cutscene = {t:'HE SAW THE FUTURE', s:'+10000 aura', i:trap.t};
+
+  list.forEach(x => b[x.f] = null);
+  for (const x of list) {
+    if (x.dead) continue;
+    const promo = x.p.t === 'p' && (x.t < 8 || x.t > 55);
+    b[x.t] = {c:x.p.c, t: promo ? 'q' : x.p.t, m:true};
+  }
+  S.boom = boom;
+  S.last = list.flatMap(x => [x.f, x.t]);
+  S.n++;
+  S.turn = 'w';
+  checkEnd();
+  if (!S.over && ['w','b'].some(c => !b.some((p,i) => p?.c === c && moves(b,i).length))) S.over = 'draw';
+  if (S.over && S.over !== 'draw') cutscene = {t:'CHECKMATE... SORT OF', s:(S.over === 'w' ? 'WHITE' : 'BLACK') + ' WINS', i:list.find(x => x.p.c === S.over).t};
+  const hits = boom.length ? boom : victims.length ? list.map(x => x.t) : [];
+  fx(boom.length ? 'boom' : hits.length ? 'hit' : null, hits);
+  Object.assign(S.fx, {cut:cutscene, aura});
+}
+
+/* ---------- jogada e rede (quem criou a sala é o juiz) ---------- */
+const send = d => conn?.open && conn.send(d);
+const sync = () => {
+  S.publico = watchers.length;
+  [conn, ...watchers].forEach(c => c?.open && c.send({type:'state', s:S}));
+  update(structuredClone(S), true);
+};
+
+function receiveMove(color, m) {
+  if (!S || S.over || S.turn !== color || S.b[m.f]?.c !== color || !moves(S.b,m.f).includes(m.t)) return;
+  const u = S.b[m.f];
+  if (u.t === 't' && !u.used) {
+    S.b[m.t] = {...u, used:true}; S.b[m.f] = null; checkEnd();
+    S.hist.push(['⧗ time stop', '…']); fx('time', [m.t]); mine = null;
+  }
+  else if (color === 'w') { pending = m; S.turn = 'b'; }
+  else resolve(pending, m);
+  sync();
+}
+
+/* ---------- sons (gerados na hora) ---------- */
+let audio;
+addEventListener('pointerdown', () => { audio ??= new AudioContext(); audio.resume(); }, true);
+function tone(freq, dur, delay = 0, type = 'sine', vol = .25) {
+  if (!audio) return;
+  const t = audio.currentTime + delay, o = audio.createOscillator(), g = audio.createGain();
+  o.type = type; o.frequency.setValueAtTime(freq, t); o.frequency.exponentialRampToValueAtTime(freq * .6, t + dur);
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(.001, t + dur);
+  o.connect(g).connect(audio.destination); o.start(t); o.stop(t + dur);
+}
+const SOM = {
+  pegar: () => tone(700, .06),
+  esconder: () => tone(420, .12, 0, 'triangle'),
+  mover: () => [0,.07].forEach(d => tone(180, .1, d, 'triangle', .5)),
+  capturar: () => { tone(160, .2, 0, 'square', .2); tone(90, .25, .03, 'sawtooth', .25); },
+  explodir: () => [220,150,100,70].forEach((f,i) => tone(f, .25, i*.04, 'sawtooth', .2)),
+  vez: () => { tone(660, .12, .35); tone(990, .18, .45); },
+  ganhar: () => [523,659,784,1047].forEach((f,i) => tone(f, .3, i*.11, 'triangle')),
+  perder: () => [392,330,262].forEach((f,i) => tone(f, .35, i*.15, 'triangle'))
+};
+
+let shown = null;
+function update(s) {
+  const old = shown;
+  if (!old || s.n !== old.n || s.over) mine = null;
+  S = s; shown = structuredClone(s); sel = null; render();
+  if (!old) return;
+  if (s.fx && s.fx.id !== old.fx?.id) {
+    if (s.fx.type) play(s.fx);
+    if (s.fx.aura?.length) auraFail();
+    if (s.fx.cut) setTimeout(cutscene, s.fx.type ? 900 : 0, s.fx.cut);
+  }
+  const played = s.hist.length > old.hist.length;
+  if (played) SOM[s.boom.length ? 'explodir' : s.taken ? 'capturar' : 'mover']();
+  if (played && s.over && s.over !== 'draw') SOM[me && s.over !== me ? 'perder' : 'ganhar']();
+  else if (s.turn === me && old.turn !== me && !s.over) SOM.vez();
+}
+
+const fx = (type, cells, from) => S.fx = {id:Math.random(), type, cells, from};
+const canPower = () => host && S.admin && !S.over && S.turn === 'w' && conn?.open;
+
+function power(cells, type, from, label) {
+  const dead = cells.filter(i => S.b[i]);
+  dead.forEach(i => S.b[i] = null);
+  checkEnd();
+  S.hist.push([label, '…']); S.boom = []; S.last = []; S.taken = dead.length > 0;
+  fx(type, type === 'summon' ? [from] : cells, from); sel = null; sync();
+}
+
+function cast(kind, dr, dc) {
+  if (!canPower()) return;
+  const from = sel, u = S.b[from], r = from >> 3, c = from % 8, cells = [];
+  for (let i = 0; i < 64; i++) {
+    const y = (i>>3) - r, x = i%8 - c;
+    if (kind === 'raio' && (dr ? y*dr > 0 && Math.abs(x) < 2 : x*dc > 0 && Math.abs(y) < 2)) cells.push(i);
+    if (kind === 'corte' && i !== from && Math.abs(x) < 2 && Math.abs(y) < 2) cells.push(i);
+  }
+  if (kind === 'flecha') {
+    for (let i = from - 8; i >= 0; i -= 8) { cells.push(i); if (S.b[i]) break; }
+    u.t = 'p';
+  } else u.used = true;
+  power(cells, kind, from, {raio:'✦ Beam', corte:'⚔ Slash', flecha:'➶ Arrow'}[kind]);
+}
+
+function drawPowers() {
+  const el = $('poderes'); el.hidden = !canPower(); el.innerHTML = '';
+  if (el.hidden) return;
+  const title = t => el.appendChild(Object.assign(document.createElement('b'), {textContent:t}));
+  const btn = (t, f) => el.appendChild(Object.assign(document.createElement('button'), {textContent:t, onclick:f}));
+  const summon = (name, t) => btn((arm === t ? '▶ ' : '') + 'Summon ' + name, () => { arm = arm === t ? null : t; sel = null; render(); });
+  title('Sorcerers'); summon('Null ✦', 'g'); summon('Blade ⚔', 's');
+  title('Time'); summon('Chronist ⧗', 't');
+  title('Generic'); summon('Archer ➶', 'a');
+  const u = sel !== null && S.b[sel];
+  if (!u || u.used) return;
+  if (u.t === 'g') [['⬆',-1,0],['⬇',1,0],['⬅',0,-1],['➡',0,1]].forEach(([a,y,x]) => btn('Beam ' + a, () => cast('raio',y,x)));
+  if (u.t === 's') btn('Slash around', () => cast('corte'));
+  if (u.t === 'a') btn('Shoot arrow', () => cast('flecha'));
+}
+
+/* ---------- efeitos exagerados ---------- */
+const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+function spawn(css, frames, ms, text = '') {
+  const e = document.body.appendChild(document.createElement('div'));
+  e.className = 'fx'; e.style.cssText = css; e.textContent = text;
+  e.animate(frames, {duration:ms, easing:'ease-out', fill:'forwards'}).onfinish = () => e.remove();
+}
+const center = i => {
+  const q = document.querySelector(`[data-i="${i}"]`).getBoundingClientRect();
+  return [q.x + q.width/2, q.y + q.height/2, q.width];
+};
+function burst(i, colors, n = 45) {
+  const [x,y,w] = center(i);
+  for (let k = 0; k < n; k++) {
+    const a = Math.random()*7, d = w*(1 + Math.random()*4), z = 4 + Math.random()*12;
+    spawn(`left:${x}px;top:${y}px;width:${z}px;height:${z}px;background:${colors[k % colors.length]};box-shadow:0 0 12px ${colors[0]}`,
+      [{transform:'none',opacity:1},{transform:`translate(${Math.cos(a)*d}px,${Math.sin(a)*d}px) rotate(720deg) scale(0)`,opacity:0}], 600 + Math.random()*700);
+  }
+  spawn(`left:${x-w/2}px;top:${y-w/2}px;width:${w}px;height:${w}px;border:6px solid ${colors[0]};border-radius:50%`,
+    [{transform:'scale(.2)',opacity:1},{transform:'scale(6)',opacity:0}], 700);
+}
+function play({type, cells, from}) {
+  const look = {
+    boom:['KABOOM!', ['#ff5400','#ffd23f','#fff']], hit:['POW!', ['#ff2e63','#fff']],
+    raio:['ANNIHILATION!', ['#38f9d7','#fff','#2979ff']], corte:['SHREDDED!', ['#ff0033','#300','#fff']],
+    flecha:['HEADSHOT!', ['#ffd23f','#8d5524']], time:['TIME STOPPED!', ['#fff','#999']],
+    summon:['SUMMONED!', ['#ffd23f','#fff','#ff9f1c']]
+  }[type];
+  const [text, colors] = look;
+  spawn(`left:0;right:0;top:35%;text-align:center;font:900 min(13vw,90px) Impact,sans-serif;color:${colors[0]};-webkit-text-stroke:3px #000`,
+    [{transform:'scale(4) rotate(-20deg)',opacity:0},{transform:'scale(1) rotate(-6deg)',opacity:1,offset:.2},{transform:'scale(1.2) rotate(-6deg)',opacity:1,offset:.8},{opacity:0}], 1500, text);
+  const fire = () => cells.forEach(i => burst(i, colors, Math.max(10, 120/cells.length | 0)));
+  if (!calm) {
+    spawn(`inset:0;background:${colors[0]}`, [{opacity:.7},{opacity:0}], 450);
+    $('jogo').animate(Array.from({length:16}, (_,k) => ({transform: k < 15 ? `translate(${(Math.random()-.5)*50*(1-k/16)}px,${(Math.random()-.5)*50*(1-k/16)}px) rotate(${(Math.random()-.5)*6}deg)` : 'none'})), 800);
+  }
+  if (type === 'time') {
+    $('jogo').animate([{filter:'invert(1) hue-rotate(180deg)'},{filter:'grayscale(1) contrast(1.6)',offset:.7},{filter:'none'}], 1800);
+    [880,660,440,220].forEach((f,k) => tone(f, .3, k*.2, 'square', .15));
+  }
+  if (type === 'flecha' && cells.length) {
+    const [x,y] = center(from), [X,Y] = center(cells.at(-1));
+    spawn(`left:${x-8}px;top:${y-25}px;font-size:50px;color:#ffd23f;text-shadow:0 20px 8px #ffd23f`,
+      [{transform:'none'},{transform:`translate(${X-x}px,${Y-y}px)`}], 350, '↑');
+    tone(1200, .3, 0, 'sawtooth');
+    return setTimeout(fire, 350);
+  }
+  if (type === 'raio' || type === 'corte') cells.forEach((i,k) => {
+    const [x,y,w] = center(i), cut = type === 'corte';
+    spawn(`left:${x-w/2}px;top:${y - (cut ? 3 : w/2)}px;width:${w}px;height:${cut ? 6 : w}px;background:${colors[0]};box-shadow:0 0 30px 10px ${colors[0]}`,
+      [{transform:`rotate(${cut ? k*47 : 0}deg) scale(0)`,opacity:1},{transform:`rotate(${cut ? k*47 : 0}deg) scale(${cut ? 2 : 1.1})`,opacity:1,offset:.5},{opacity:0}], 900);
+  });
+  if (type === 'raio' || type === 'corte') SOM.explodir();
+  fire();
+}
+
+function cutscene({t, s: sub, i}) {
+  const [x,y] = center(i), box = $('jogo').getBoundingClientRect();
+  for (const side of ['top','bottom']) spawn(`left:0;right:0;${side}:0;height:14vh;background:#000`,
+    [{transform:`scaleY(0)`},{transform:'none',offset:.1},{transform:'none',offset:.9},{transform:'scaleY(0)'}], 2600);
+  if (!calm) {
+    $('jogo').style.transformOrigin = `${x-box.x}px ${y-box.y}px`;
+    $('jogo').animate([{transform:'none',filter:'none'},{transform:'scale(1.9) rotate(-5deg)',filter:'grayscale(1) contrast(1.8)',offset:.15},
+      {transform:'scale(2.2) rotate(3deg)',filter:'saturate(3) contrast(1.4)',offset:.75},{transform:'none',filter:'none'}], 2600);
+    spawn('inset:0;background:#fff', [{opacity:1},{opacity:0}], 300);
+  }
+  const text = (top, size, msg) => spawn(`left:0;right:0;top:${top};text-align:center;font:italic 900 ${size} Impact,sans-serif;color:#fff;text-shadow:4px 0 #ff0050,-4px 0 #00f2ea`,
+    [{opacity:0,transform:'scale(3)'},{opacity:1,transform:'none',offset:.15},{opacity:1,transform:'scale(1.15)',offset:.85},{opacity:0}], 2600, msg);
+  text('68%', 'min(10vw,72px)', t); text('80%', 'min(5vw,30px)', sub);
+  [0,.45,.9,1.1].forEach(d => tone(90, .4, d, 'sine', .8));
+}
+function auraFail() {
+  const lines = ['-10000 AURA', 'ZERO AURA 💀', 'BRO ATE HIS OWN PIECE', 'AURA DEBT', 'NPC MOVE'];
+  spawn('left:0;right:0;top:15%;text-align:center;font:900 min(11vw,80px) Impact,sans-serif;color:#b56bff;-webkit-text-stroke:3px #000',
+    [{opacity:0,transform:'translateY(-80px)'},{opacity:1,transform:'none',offset:.2},{opacity:1,offset:.8},{opacity:0,transform:'translateY(120px) rotate(12deg)'}], 2400, lines[Math.random()*lines.length | 0]);
+  [300,285,200].forEach(f => tone(f, 1.6, 0, 'sawtooth', .18));
+}
+
+function click(i) {
+  if (!me || !conn?.open || S.over || S.turn !== me) return;
+  if (arm) {
+    if (S.b[i]) return status('Pick an empty square to summon.');
+    S.b[i] = {c:'w', t:arm, m:true}; arm = null;
+    return power([], 'summon', i, 'Summon');
+  }
+  if (sel === i) { sel = null; render(); }
+  else if (sel !== null && moves(S.b,sel).includes(i)) {
+    const m = {f:sel, t:i};
+    const stop = S.b[sel].t === 't' && !S.b[sel].used;
+    mine = stop ? null : {...m, p:S.b[sel]}; sel = null; SOM.esconder();
+    host ? receiveMove('w', m) : send({type:'move', m});
+    render();
+  } else {
+    sel = S.b[i]?.c === me ? i : null;
+    if (sel !== null) SOM.pegar();
+    render();
+  }
+}
+
+/* ---------- tela ---------- */
+const piece = p => `<span class="${p.c}${'gsta'.includes(p.t) ? ' esp' : ''}">${GLYPH[p.t]}\uFE0E</span>`;
+
+function render() {
+  const el = $('board'); $('jogo').hidden = false; el.innerHTML = '';
+  const hints = sel === null ? [] : moves(S.b, sel);
+  for (let v = 0; v < 64; v++) {
+    const i = me === 'b' ? 63 - v : v;
+    const q = document.createElement('button');
+    q.className = 'sq' + (((i>>3) + i) % 2 ? ' d' : '')
+      + (S.last.includes(i) ? ' last' : '') + (S.boom.includes(i) ? ' boom' : '')
+      + (sel === i ? ' sel' : '') + (hints.includes(i) ? ' hint' : '')
+      + (mine && (mine.f === i || mine.t === i) ? ' mine' : '');
+    q.setAttribute('aria-label', 'abcdefgh'[i%8] + (8 - (i>>3)));
+    if (S.b[i]) q.innerHTML = piece(S.b[i]);
+    if (mine?.t === i) q.innerHTML += `<span class="ghost">${piece(mine.p)}</span>`;
+    q.dataset.i = i;
+    q.onclick = () => click(i);
+    el.appendChild(q);
+  }
+  $('hist').innerHTML = S.hist.map(([w,k]) => `<li>${w}, ${k}</li>`).join('');
+  $('painel').scrollTop = $('painel').scrollHeight;
+  $('publico').textContent = 'Watching: ' + S.publico;
+  $('revanche').hidden = !S.over || !me;
+  drawPowers();
+  const cor = me === 'w' ? 'white' : 'black';
+  if (!me) return status(S.over ? (S.over === 'draw' ? 'Draw!' : `${S.over === 'w' ? 'White' : 'Black'} wins!`)
+    : `You are watching. ${S.turn === 'w' ? 'White' : 'Black'} to move.`);
+  status(S.over ? (S.over === 'draw' ? 'Draw!' : S.over === me ? 'You win! 🏆' : 'You lose.')
+    : S.turn === me ? `Your turn (${cor}): pick your move`
+    : mine ? 'Move hidden. Waiting for your opponent…' : 'Your opponent is picking in secret…');
+}
+
+/* ---------- conexão ---------- */
+function wire(c) {
+  c.on('data', d => {
+    if (host) {
+      if (c !== conn) return;
+      if (d.type === 'move') receiveMove('b', d.m);
+      if (d.type === 'again' && S.over) restart();
+    } else {
+      if (d.type === 'state') update(d.s);
+      if (d.type === 'role') me = d.role;
+    }
+  });
+  c.on('close', () => {
+    if (!host) return status('Room closed or connection lost. Reload to try again.');
+    if (c === conn) status('Opponent left. The next person to open the link plays black.');
+    else { watchers = watchers.filter(w => w !== c); if (conn?.open) sync(); }
+  });
+}
+
+function restart() { arm = null; pending = null; mine = null; S = newGame(S.n + 1); sync(); }
+
+function startPeer(onOpen) {
+  if (!window.Peer) return status('Connection library failed to load. Check your internet and reload.');
+  peer = new Peer();
+  peer.on('open', onOpen);
+  peer.on('error', e => status(e.type === 'peer-unavailable'
+    ? 'Room not found. Ask for a new link.' : 'Connection error: ' + e.type + '. Reload the page.'));
+}
+
+$('admin').onclick = () => { adminRoom = true; $('criar').onclick(); };
+$('criar').onclick = () => {
+  $('criar').hidden = $('admin').hidden = true;
+  status('Creating room…');
+  startPeer(id => {
+    $('link').value = location.href.split('#')[0] + '#sala=' + id;
+    $('convite').hidden = false;
+    status(location.protocol === 'file:'
+      ? 'Host this file online so the link works for a friend.'
+      : 'Send the link and wait for your opponent…');
+  });
+  peer?.on('connection', c => {
+    wire(c);
+    c.on('open', () => {
+      if (conn?.open) { watchers.push(c); c.send({type:'role', role:null}); }
+      else { conn = c; c.send({type:'role', role:'b'}); S ??= newGame(); }
+      sync();
+    });
+  });
+};
+
+$('copiar').onclick = () => {
+  $('link').select();
+  navigator.clipboard?.writeText($('link').value).catch(() => {});
+  $('copiar').textContent = 'Link copied';
+};
+
+$('revanche').onclick = () => host ? restart() : send({type:'again'});
+
+window.addEventListener('hashchange', () => location.reload());
+
+if (!host) {
+  $('preset').hidden = true;
+  $('criar').hidden = $('admin').hidden = true;
+  status('Joining room…');
+  startPeer(() => { conn = peer.connect(room, {reliable:true}); wire(conn); });
+}
+</script>
+</body>
+</html>

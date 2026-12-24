@@ -1,0 +1,213 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Simultaneous Chess: 3–4 players</title>
+<style>
+body{margin:0;background:#172a33;color:#eee;font-family:system-ui;text-align:center;padding:10px}
+button,input,select{font:inherit;padding:8px;margin:4px;border-radius:6px;border:0}
+#board{display:grid;grid-template:repeat(14,minmax(0,1fr))/repeat(14,minmax(0,1fr));width:min(96vw,75vh);aspect-ratio:1;margin:auto}
+.q{padding:0;margin:0;border:0;border-radius:0;min-width:0;min-height:0;overflow:hidden;background:#d6e2dc;font-size:min(5.5vw,4.2vh);line-height:1}
+.d{background:#5f8a8b}.off{visibility:hidden}.sel,.mine{box-shadow:inset 0 0 0 3px #e0529c}.hint{box-shadow:inset 0 0 0 3px #f2b84b}
+img{width:32px;height:32px;border-radius:50%;vertical-align:middle;object-fit:cover}
+</style></head><body>
+<a href="index.html" style="color:#f2b84b">1v1</a>
+<div id="menu"><input id="nick" placeholder="Nickname" maxlength="14"><label>Photo <input id="photo" type="file" accept="image/*"></label><br>
+<select id="size"><option value="4">4 players (teams)</option><option value="3">3 players (free for all)</option></select><button id="create">Create room</button></div>
+<div id="lobby" hidden><input id="link" readonly><button id="start">Start (bots fill empty seats)</button></div>
+<div id="list"></div><h3 id="status"></h3><div id="board"></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const NAMES = ['White','Red','Black','Blue'], HUE = ['#fff','#d0102f','#111','#1247d6'], G = {k:'♚',q:'♛',r:'♜',b:'♝',n:'♞',p:'♟'};
+const FWD = [[-1,0],[0,1],[1,0],[0,-1]], VAL = {k:100,q:9,r:5,b:3,n:3,p:1};
+const room = new URLSearchParams(location.hash.slice(1)).get('sala'), host = !room;
+let profile = {nick:'Player' + (Math.random()*999|0), elo:1000, pic:''};
+try { profile = JSON.parse(localStorage.getItem('profile')) || profile; } catch {}
+const save = () => { try { localStorage.setItem('profile', JSON.stringify(profile)); } catch {} };
+$('nick').value = profile.nick;
+$('nick').onchange = () => { profile.nick = $('nick').value.trim() || profile.nick; save(); };
+$('photo').onchange = async () => {
+  const img = await createImageBitmap($('photo').files[0]), c = document.createElement('canvas');
+  c.width = c.height = 64; const m = Math.min(img.width, img.height);
+  c.getContext('2d').drawImage(img, (img.width-m)/2, (img.height-m)/2, m, m, 0, 0, 64, 64);
+  profile.pic = c.toDataURL('image/jpeg'); save();
+};
+
+let peer, hostConn, S = null, seats = [], me = 0, sel = null, mine = null, picks = {}, watchers = [], rated = false;
+const valid = i => { const r = i/14|0, c = i%14; return (r > 2 && r < 11) || (c > 2 && c < 11); };
+const team = s => S.size === 4 ? (s < 2 ? 0 : 1) : s;
+
+function moves(i) {
+  const b = S.b, p = b[i], r = i/14|0, c = i%14, out = [];
+  const at = (y,x) => y >= 0 && y < 14 && x >= 0 && x < 14 && valid(y*14+x);
+  const add = (y,x) => { if (!at(y,x)) return; const q = b[y*14+x]; if (!q || !(q.t === 'k' && team(q.s) === team(p.s))) out.push(y*14+x); };
+  const straight = [[1,0],[-1,0],[0,1],[0,-1]], diag = [[1,1],[1,-1],[-1,1],[-1,-1]];
+  if (p.t === 'p') {
+    const [dy,dx] = FWD[p.s], start = [13-r, c, r, 13-c][p.s] === 1;
+    if (at(r+dy,c+dx) && !b[(r+dy)*14+c+dx]) { add(r+dy,c+dx); if (start && !b[(r+2*dy)*14+c+2*dx]) add(r+2*dy,c+2*dx); }
+    for (const k of [-1,1]) { const y = r+dy+(dx?k:0), x = c+dx+(dy?k:0); if (at(y,x) && b[y*14+x]) add(y,x); }
+  } else if (p.t === 'n') [[1,2],[2,1],[-1,2],[-2,1],[1,-2],[2,-1],[-1,-2],[-2,-1]].forEach(([y,x]) => add(r+y,c+x));
+  else if (p.t === 'k') [...straight,...diag].forEach(([y,x]) => add(r+y,c+x));
+  else for (const [y,x] of p.t === 'r' ? straight : p.t === 'b' ? diag : [...straight,...diag])
+    for (let a = r+y, d = c+x; at(a,d); a += y, d += x) { add(a,d); if (b[a*14+d]) break; }
+  return out;
+}
+
+const movesOf = s => S.b.flatMap((p,f) => p?.s === s ? moves(f).map(t => ({f,t})) : []);
+
+function newGame(size) {
+  const b = Array(196).fill(null);
+  for (let s = 0; s < size; s++) for (let k = 0; k < 8; k++)
+    for (const [r,c,t] of [[13,3+k,'rnbqkbnr'[k]], [12,3+k,'p']]) {
+      const [y,x] = [[r,c], [c,13-r], [13-r,13-c], [13-c,r]][s];
+      b[y*14+x] = {s,t};
+    }
+  return {b, size, turn:0, n:0, alive:[...Array(size).keys()], winner:null, hit:false};
+}
+
+function resolve() {
+  const b = S.b, list = Object.values(picks).map(m => ({...m, p:b[m.f]}));
+  const still = i => b[i] && !list.some(y => y.f === i);
+  list.forEach(x => x.own = still(x.t) && team(b[x.t].s) === team(x.p.s));
+  for (const x of list) for (const y of list) {
+    if (x === y) continue;
+    if (x.t === y.t && !x.own) x.dead = true;
+    if (x.f === y.t && x.t === y.f) x.dead = true;
+  }
+  const out = new Set();
+  S.hit = list.some(x => x.dead || still(x.t));
+  list.forEach(x => b[x.f] = null);
+  for (const x of list) {
+    if (x.dead) { if (x.p.t === 'k') out.add(x.p.s); continue; }
+    if (b[x.t]?.t === 'k') out.add(b[x.t].s);
+    const r = x.t/14|0, c = x.t%14;
+    b[x.t] = {s:x.p.s, t: x.p.t === 'p' && [13-r, c, r, 13-c][x.p.s] >= 7 ? 'q' : x.p.t};
+  }
+  S.alive = S.alive.filter(s => !out.has(s));
+  b.forEach((p,i) => { if (p && out.has(p.s)) b[i] = null; });
+  picks = {}; S.n++;
+}
+
+function advance() {
+  while (S.winner === null) {
+    const teams = [...new Set(S.alive.map(team))];
+    if (teams.length < 2 || S.n > 300) { S.winner = teams.length === 1 ? teams[0] : -1; break; }
+    const s = S.alive.find(a => !(a in picks));
+    if (s === undefined) { resolve(); continue; }
+    const all = movesOf(s);
+    if (!all.length) { S.alive = S.alive.filter(a => a !== s); continue; }
+    S.turn = s;
+    if (!seats[s].bot) break;
+    const score = m => (S.b[m.t] ? (team(S.b[m.t].s) === team(s) ? -20 : VAL[S.b[m.t].t] * 3) : 0) + Math.random()*4;
+    picks[s] = all.map(m => [score(m), m]).sort((a,b) => b[0]-a[0])[0][1];
+  }
+  share();
+}
+
+const card = () => seats.map(p => p && {nick:p.nick, elo:p.elo, pic:p.pic, bot:p.bot});
+function share() {
+  seats.forEach((p,i) => p?.conn?.open && p.conn.send({S, seats:card(), me:i}));
+  watchers.forEach(c => c.open && c.send({S, seats:card(), me:-1}));
+  receive({S:S && structuredClone(S), seats:card(), me:0});
+}
+
+let audio;
+addEventListener('pointerdown', () => { audio ??= new AudioContext(); }, true);
+function beep(f, d = .15) {
+  if (!audio) return;
+  const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime;
+  o.type = 'triangle'; o.frequency.value = f; g.gain.setValueAtTime(.3,t); g.gain.exponentialRampToValueAtTime(.001,t+d);
+  o.connect(g).connect(audio.destination); o.start(); o.stop(t+d);
+}
+
+let lastN = 0;
+function receive(d) {
+  const list = d.seats;
+  me = d.me; const game = d.S;
+  $('list').innerHTML = '';
+  list.forEach((p,i) => {
+    const e = $('list').appendChild(document.createElement('span'));
+    e.style.cssText = `display:inline-block;margin:6px;padding:4px 8px;border-bottom:4px solid ${HUE[i]}`;
+    if (p?.pic?.startsWith('data:image/')) e.appendChild(new Image()).src = p.pic;
+    e.append(p ? ` ${p.nick} (${p.bot ? 'bot' : p.elo})` : ' empty seat');
+  });
+  if (!game) return $('status').textContent = 'Waiting in the lobby…';
+  S = game; sel = null; $('lobby').hidden = $('menu').hidden = true;
+  if (S.n !== lastN) { mine = null; lastN = S.n; beep(S.hit ? 90 : 220, .3);
+    if (S.hit) $('board').animate([{transform:'translate(-14px,8px)'},{transform:'translate(12px,-9px)'},{transform:'translate(-8px,-5px)'},{transform:'none'}], 400); }
+  if (S.winner !== null && !rated) {
+    rated = true;
+    if (me >= 0 && S.winner >= 0) { profile.elo += team(me) === S.winner ? 16 : -16; save(); }
+  }
+  draw();
+}
+
+function draw() {
+  const el = $('board'); el.innerHTML = '';
+  const hints = sel === null ? [] : moves(sel);
+  S.b.forEach((p,i) => {
+    const q = el.appendChild(document.createElement('button'));
+    q.className = 'q' + (((i/14|0) + i) % 2 ? ' d' : '') + (valid(i) ? '' : ' off') + (sel === i ? ' sel' : '') + (hints.includes(i) ? ' hint' : '') + (mine && (mine.f === i || mine.t === i) ? ' mine' : '');
+    if (p) { q.textContent = G[p.t] + '\uFE0E'; q.style.color = HUE[p.s]; q.style.textShadow = '0 0 2px ' + (p.s === 0 ? '#000' : '#fff'); }
+    q.onclick = () => {
+      if (S.winner !== null || S.turn !== me) return;
+      if (hints.includes(i)) { mine = {f:sel, t:i}; sel = null; beep(440); host ? pick(0, mine) : hostConn.send({move:mine}); if (!host) draw(); }
+      else { sel = S.b[i]?.s === me ? i : null; draw(); }
+    };
+  });
+  $('status').textContent = S.winner !== null ? (S.winner < 0 ? 'Draw!' : (S.size === 4 ? (S.winner ? 'Black + Blue' : 'White + Red') : NAMES[S.winner]) + ' wins!')
+    : S.turn === me ? `Your turn (${NAMES[me]})` : `${NAMES[S.turn]} is picking in secret…`;
+}
+
+function pick(s, m) {
+  if (S.winner !== null || S.turn !== s || S.b[m.f]?.s !== s || !moves(m.f).includes(m.t)) return;
+  picks[s] = m; advance();
+}
+
+function join(c) {
+  c.on('data', d => {
+    const s = seats.findIndex(p => p?.conn === c);
+    if (d.move && s > 0) return pick(s, d.move);
+    if (!d.join || s >= 0) return;
+    const free = S ? -1 : seats.indexOf(null);
+    if (free < 0) { watchers.push(c); return share(); }
+    let nick = String(d.join.nick).slice(0,14), n = 2;
+    while (seats.some(p => p?.nick === nick)) nick = String(d.join.nick).slice(0,12) + n++;
+    seats[free] = {nick, elo:Number(d.join.elo) || 1000, pic:d.join.pic, conn:c};
+    share();
+  });
+  c.on('close', () => {
+    const s = seats.findIndex(p => p?.conn === c);
+    if (s < 0) return;
+    if (!S) seats[s] = null; else seats[s].bot = true;
+    S ? advance() : share();
+  });
+}
+
+$('create').onclick = () => {
+  seats = Array(+$('size').value).fill(null); seats[0] = {...profile};
+  $('menu').hidden = true; $('lobby').hidden = false; share();
+  if (!window.Peer) return $('link').value = 'Offline: bots only';
+  peer = new Peer();
+  peer.on('open', id => $('link').value = location.href.split('#')[0] + '#sala=' + id);
+  peer.on('connection', join);
+};
+$('link').onclick = () => { $('link').select(); navigator.clipboard?.writeText($('link').value).catch(() => {}); };
+$('start').onclick = () => {
+  seats = seats.map((p,i) => p || {nick:'Bot ' + NAMES[i], elo:800, bot:true});
+  S = newGame(seats.length); picks = {}; advance();
+};
+
+if (!host) {
+  $('create').hidden = $('size').hidden = true;
+  const btn = document.createElement('button'); btn.textContent = 'Join room'; $('menu').append(btn);
+  btn.onclick = () => {
+    btn.disabled = true; peer = new Peer();
+    peer.on('open', () => {
+      hostConn = peer.connect(room, {reliable:true});
+      hostConn.on('open', () => hostConn.send({join:profile}));
+      hostConn.on('data', receive);
+      hostConn.on('close', () => $('status').textContent = 'Room closed.');
+    });
+    peer.on('error', () => $('status').textContent = 'Could not connect. Ask for a new link.');
+  };
+}
+</script></body></html>
